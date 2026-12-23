@@ -56,8 +56,9 @@ class Simulation {
     void factorize(Matrix& mObj);
     bool solve_step(Matrix& mObj);
     void setup(Input& iObj, Matrix& mObj);
+    struct LineHistory;
     void trans_sim(Matrix& mObj);
-    void setup_b(Matrix& mObj, int64_t i, double step, double factor = 1);
+    void setup_b(Matrix& mObj, int64_t i, double step, const LineHistory& history, double factor = 1);
     void reduce_step(Input& iObj, Matrix& mObj);
 
     void handle_cs(Matrix& mObj, double& step, const int64_t& i);
@@ -69,7 +70,7 @@ class Simulation {
     void handle_ps(Matrix& mObj, const int64_t& i, double& step, double factor = 1);
     void handle_ccvs(Matrix& mObj);
     void handle_vccs(Matrix& mObj);
-    void handle_tx(Matrix& mObj, const int64_t& i, double& step, double factor = 1);
+    void handle_tx(Matrix& mObj, const int64_t& i, const LineHistory& history, double factor = 1);
 
   public:
     Results results;
