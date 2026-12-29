@@ -7,6 +7,10 @@
   constraints, derivatives and phase offsets now supply consistent histories,
   including after timestep restarts. Inconsistent or underdetermined states
   produce an error. See the [initial-state guide](docs/model_limits.md#capacitor-voltage).
+- Reduced memory use for ideal transmission lines when only selected traces
+  are requested. JoSIM now keeps unrequested port samples in ring buffers
+  sized for the longest delay that uses each variable, plus two timesteps
+  in phase mode. Requested traces retain their full history.
 
 ## 3.1.0
 
