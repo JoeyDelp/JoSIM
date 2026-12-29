@@ -61,6 +61,56 @@ void validate_matrix(const Matrix& matrix) {
 
 } // namespace
 
+// Solver-only samples live for one transient attempt. Requested traces can
+// be read directly from Results and don't need a second copy in the ring.
+struct Simulation::LineHistory {
+    const Results& results;
+    std::vector<std::vector<double>> rings;
+    std::vector<size_t> indices;
+
+    LineHistory(const Matrix& matrix, const Results& output, size_t samples, AnalysisType analysis)
+        : results(output) {
+        if (matrix.relevantTraces.empty() || matrix.components.txIndices.empty()) { return; }
+        try {
+            rings.resize(results.xVector.size());
+            for (const auto index : matrix.components.txIndices) {
+                const auto& line = std::get<TransmissionLine>(matrix.components.devices.at(index));
+                const auto delay = static_cast<size_t>(line.timestepDelay_);
+                if (delay >= samples) { continue; } // No wave arrives during this run.
+                // Phase mode also reads the two samples preceding the delayed
+                // sample. All of these reads precede writing the current step.
+                const auto capacity = std::min(samples, delay + (analysis == AnalysisType::Phase ? 2 : 0));
+                for (const auto& variable : {line.indexInfo.posIndex_, line.indexInfo.negIndex_,
+                                            line.posIndex2_, line.negIndex2_,
+                                            line.indexInfo.currentIndex_, int_o{line.currentIndex2_}}) {
+                    if (!variable || results.xVector[*variable]) { continue; }
+                    auto& ring = rings[*variable];
+                    if (ring.empty()) { indices.push_back(*variable); }
+                    // A node shared by lines needs the longest delay that reads it.
+                    if (ring.size() < capacity) { ring.resize(capacity); }
+                }
+            }
+        } catch (const std::bad_alloc&) {
+            Errors::simulation_errors(SimulationErrors::STORAGE_ALLOCATION_FAILED, std::to_string(samples));
+        } catch (const std::length_error&) {
+            Errors::simulation_errors(SimulationErrors::STORAGE_ALLOCATION_FAILED, std::to_string(samples));
+        }
+    }
+
+    void store(const std::vector<double>& solution, size_t sample) {
+        for (const auto index : indices) {
+            auto& ring = rings[index];
+            ring[sample % ring.size()] = solution[index];
+        }
+    }
+
+    double at(size_t index, size_t sample) const {
+        if (const auto& history = results.xVector.at(index)) { return history->at(sample); }
+        const auto& ring = rings.at(index);
+        return ring[sample % ring.size()];
+    }
+};
+
 Simulation::Simulation(Input& iObj, Matrix& mObj) {
     while (needsTR_) {
         validate_matrix(mObj);
@@ -172,6 +222,7 @@ void Simulation::setup(Input& iObj, Matrix& mObj) {
 }
 
 void Simulation::trans_sim(Matrix& mObj) {
+    LineHistory lineHistory(mObj, results, static_cast<size_t>(simSize_), atyp_);
     // Ensure time axis is cleared
     results.timeAxis.clear();
     ProgressBar bar;
@@ -186,6 +237,7 @@ void Simulation::trans_sim(Matrix& mObj) {
     // Initialize the b matrix
     b_.resize(mObj.rp.size(), 0.0);
     capacitorIC_ = initialize_capacitors(mObj);
+    if (capacitorIC_) { lineHistory.store(x_, 0); }
     if (startup_) {
         // Stabilize the simulation before starting at t=0
         const double proposed = 2 * pow(10, (abs(log10(stepSize_)) - 12) * 2 + 1);
@@ -195,7 +247,7 @@ void Simulation::trans_sim(Matrix& mObj) {
         }
         for (int64_t i = -startup; i < 0; ++i) {
             // Setup the b matrix
-            setup_b(mObj, i, i * stepSize_);
+            setup_b(mObj, i, i * stepSize_, lineHistory);
             if (needsTR_) { return; }
             if (!solve_step(mObj)) { return; }
             for (auto& history : results.phaseBefore) {
@@ -214,13 +266,14 @@ void Simulation::trans_sim(Matrix& mObj) {
         // If not minimal printing report progress
         if (!minOut_) { bar.update(static_cast<float>(i)); }
         // Setup the b matrix
-        setup_b(mObj, i, i * stepSize_);
+        setup_b(mObj, i, i * stepSize_, lineHistory);
         if (needsTR_) { return; }
         if (!solve_step(mObj)) { return; }
         // Store results (only requested, to prevent massive memory usage)
         for (auto j = 0; j < results.xVector.size(); ++j) {
             if (results.xVector.at(j)) { results.xVector.at(j).value().emplace_back(x_.at(j)); }
         }
+        lineHistory.store(x_, static_cast<size_t>(i));
         // Store the time step
         results.timeAxis.emplace_back(step);
     }
@@ -251,7 +304,7 @@ void Simulation::reduce_step(Input& iObj, Matrix& mObj) {
     results.timeAxis.clear();
 }
 
-void Simulation::setup_b(Matrix& mObj, int64_t i, double step, double factor) {
+void Simulation::setup_b(Matrix& mObj, int64_t i, double step, const LineHistory& lineHistory, double factor) {
     // Clear b matrix and reset
     b_.clear();
     b_.resize(mObj.rp.size(), 0.0);
@@ -277,7 +330,7 @@ void Simulation::setup_b(Matrix& mObj, int64_t i, double step, double factor) {
     // Handle vccs
     handle_vccs(mObj);
     // Handle transmission lines
-    handle_tx(mObj, i, step);
+    handle_tx(mObj, i, lineHistory);
 }
 
 void Simulation::handle_cs(Matrix& mObj, double& step, const int64_t& i) {
@@ -598,7 +651,7 @@ void Simulation::handle_vccs(Matrix& mObj) {
     }
 }
 
-void Simulation::handle_tx(Matrix& mObj, const int64_t& i, double& step, double factor) {
+void Simulation::handle_tx(Matrix& mObj, const int64_t& i, const LineHistory& lineHistory, double factor) {
     for (const auto& j : mObj.components.txIndices) {
         auto&              temp = std::get<TransmissionLine>(mObj.components.devices.at(j));
         // Z0
@@ -614,30 +667,30 @@ void Simulation::handle_tx(Matrix& mObj, const int64_t& i, double& step, double 
             if (i >= k) {
                 // φ1n-k
                 if (nc == NodeConfig::POSGND) {
-                    temp.nk_1_ = results.xVector.at(posInd.value()).value().at(i - k);
+                    temp.nk_1_ = lineHistory.at(posInd.value(), i - k);
                 } else if (nc == NodeConfig::GNDNEG) {
-                    temp.nk_1_ = -results.xVector.at(negInd.value()).value().at(i - k);
+                    temp.nk_1_ = -lineHistory.at(negInd.value(), i - k);
                 } else if (nc == NodeConfig::POSNEG) {
-                    temp.nk_1_ = results.xVector.at(posInd.value()).value().at(i - k)
-                                 - results.xVector.at(negInd.value()).value().at(i - k);
+                    temp.nk_1_ = lineHistory.at(posInd.value(), i - k)
+                                 - lineHistory.at(negInd.value(), i - k);
                 } else {
                     temp.nk_1_ = 0.0;
                 }
                 // φ2n-k
                 if (nc2 == NodeConfig::POSGND) {
-                    temp.nk_2_ = results.xVector.at(posInd2.value()).value().at(i - k);
+                    temp.nk_2_ = lineHistory.at(posInd2.value(), i - k);
                 } else if (nc2 == NodeConfig::GNDNEG) {
-                    temp.nk_2_ = -results.xVector.at(negInd2.value()).value().at(i - k);
+                    temp.nk_2_ = -lineHistory.at(negInd2.value(), i - k);
                 } else if (nc2 == NodeConfig::POSNEG) {
-                    temp.nk_2_ = results.xVector.at(posInd2.value()).value().at(i - k)
-                                 - results.xVector.at(negInd2.value()).value().at(i - k);
+                    temp.nk_2_ = lineHistory.at(posInd2.value(), i - k)
+                                 - lineHistory.at(negInd2.value(), i - k);
                 } else {
                     temp.nk_2_ = 0.0;
                 }
                 // I1n-k
-                double& I1nk   = results.xVector.at(curInd).value().at(i - k);
+                const double I1nk   = lineHistory.at(curInd, i - k);
                 // I2n-k
-                double& I2nk   = results.xVector.at(curInd2).value().at(i - k);
+                const double I2nk   = lineHistory.at(curInd2, i - k);
                 // I1 = ZI2n-k + V2n-k
                 b_.at(curInd)  = Z * I2nk + temp.nk_2_;
                 // I2 = ZI1n-k + V1n-k
@@ -671,30 +724,30 @@ void Simulation::handle_tx(Matrix& mObj, const int64_t& i, double& step, double 
             if (i >= k) {
                 // φ1n-k
                 if (nc == NodeConfig::POSGND) {
-                    temp.nk_1_ = results.xVector.at(posInd.value()).value().at(i - k);
+                    temp.nk_1_ = lineHistory.at(posInd.value(), i - k);
                 } else if (nc == NodeConfig::GNDNEG) {
-                    temp.nk_1_ = -results.xVector.at(negInd.value()).value().at(i - k);
+                    temp.nk_1_ = -lineHistory.at(negInd.value(), i - k);
                 } else if (nc == NodeConfig::POSNEG) {
-                    temp.nk_1_ = results.xVector.at(posInd.value()).value().at(i - k)
-                                 - results.xVector.at(negInd.value()).value().at(i - k);
+                    temp.nk_1_ = lineHistory.at(posInd.value(), i - k)
+                                 - lineHistory.at(negInd.value(), i - k);
                 } else {
                     temp.nk_1_ = 0.0;
                 }
                 // φ2n-k
                 if (nc2 == NodeConfig::POSGND) {
-                    temp.nk_2_ = results.xVector.at(posInd2.value()).value().at(i - k);
+                    temp.nk_2_ = lineHistory.at(posInd2.value(), i - k);
                 } else if (nc2 == NodeConfig::GNDNEG) {
-                    temp.nk_2_ = -results.xVector.at(negInd2.value()).value().at(i - k);
+                    temp.nk_2_ = -lineHistory.at(negInd2.value(), i - k);
                 } else if (nc2 == NodeConfig::POSNEG) {
-                    temp.nk_2_ = results.xVector.at(posInd2.value()).value().at(i - k)
-                                 - results.xVector.at(negInd2.value()).value().at(i - k);
+                    temp.nk_2_ = lineHistory.at(posInd2.value(), i - k)
+                                 - lineHistory.at(negInd2.value(), i - k);
                 } else {
                     temp.nk_2_ = 0.0;
                 }
                 // I1n-k
-                double& I1nk = results.xVector.at(curInd).value().at(i - k);
+                const double I1nk = lineHistory.at(curInd, i - k);
                 // I2n-k
-                double& I2nk = results.xVector.at(curInd2).value().at(i - k);
+                const double I2nk = lineHistory.at(curInd2, i - k);
                 if (i == k) {
                     // I1 = Z(2e/hbar)(2h/3)I2n-k + (4/3)φ1n-1 - (1/3)φ1n-2 + φ2n-k
                     b_.at(curInd) = (Z / Constants::SIGMA) * ((2.0 * stepSize_ * factor) / 3.0) * I2nk
@@ -705,23 +758,23 @@ void Simulation::handle_tx(Matrix& mObj, const int64_t& i, double& step, double 
                 } else if (i == k + 1) {
                     // φ1n-k-1
                     if (nc == NodeConfig::POSGND) {
-                        temp.nk1_1_ = results.xVector.at(posInd.value()).value().at(i - k - 1);
+                        temp.nk1_1_ = lineHistory.at(posInd.value(), i - k - 1);
                     } else if (nc == NodeConfig::GNDNEG) {
-                        temp.nk1_1_ = -results.xVector.at(negInd.value()).value().at(i - k - 1);
+                        temp.nk1_1_ = -lineHistory.at(negInd.value(), i - k - 1);
                     } else if (nc == NodeConfig::POSNEG) {
-                        temp.nk1_1_ = results.xVector.at(posInd.value()).value().at(i - k - 1)
-                                      - results.xVector.at(negInd.value()).value().at(i - k - 1);
+                        temp.nk1_1_ = lineHistory.at(posInd.value(), i - k - 1)
+                                      - lineHistory.at(negInd.value(), i - k - 1);
                     } else {
                         temp.nk1_1_ = 0.0;
                     }
                     // φ2n-k-1
                     if (nc2 == NodeConfig::POSGND) {
-                        temp.nk1_2_ = results.xVector.at(posInd2.value()).value().at(i - k - 1);
+                        temp.nk1_2_ = lineHistory.at(posInd2.value(), i - k - 1);
                     } else if (nc2 == NodeConfig::GNDNEG) {
-                        temp.nk1_2_ = -results.xVector.at(negInd2.value()).value().at(i - k - 1);
+                        temp.nk1_2_ = -lineHistory.at(negInd2.value(), i - k - 1);
                     } else if (nc2 == NodeConfig::POSNEG) {
-                        temp.nk1_2_ = results.xVector.at(posInd2.value()).value().at(i - k - 1)
-                                      - results.xVector.at(negInd2.value()).value().at(i - k - 1);
+                        temp.nk1_2_ = lineHistory.at(posInd2.value(), i - k - 1)
+                                      - lineHistory.at(negInd2.value(), i - k - 1);
                     } else {
                         temp.nk1_2_ = 0.0;
                     }
@@ -738,45 +791,45 @@ void Simulation::handle_tx(Matrix& mObj, const int64_t& i, double& step, double 
                 } else if (i > k + 1) {
                     // φ1n-k-1
                     if (nc == NodeConfig::POSGND) {
-                        temp.nk1_1_ = results.xVector.at(posInd.value()).value().at(i - k - 1);
+                        temp.nk1_1_ = lineHistory.at(posInd.value(), i - k - 1);
                     } else if (nc == NodeConfig::GNDNEG) {
-                        temp.nk1_1_ = -results.xVector.at(negInd.value()).value().at(i - k - 1);
+                        temp.nk1_1_ = -lineHistory.at(negInd.value(), i - k - 1);
                     } else if (nc == NodeConfig::POSNEG) {
-                        temp.nk1_1_ = results.xVector.at(posInd.value()).value().at(i - k - 1)
-                                      - results.xVector.at(negInd.value()).value().at(i - k - 1);
+                        temp.nk1_1_ = lineHistory.at(posInd.value(), i - k - 1)
+                                      - lineHistory.at(negInd.value(), i - k - 1);
                     } else {
                         temp.nk1_1_ = 0.0;
                     }
                     // φ2n-k-1
                     if (nc2 == NodeConfig::POSGND) {
-                        temp.nk1_2_ = results.xVector.at(posInd2.value()).value().at(i - k - 1);
+                        temp.nk1_2_ = lineHistory.at(posInd2.value(), i - k - 1);
                     } else if (nc2 == NodeConfig::GNDNEG) {
-                        temp.nk1_2_ = -results.xVector.at(negInd2.value()).value().at(i - k - 1);
+                        temp.nk1_2_ = -lineHistory.at(negInd2.value(), i - k - 1);
                     } else if (nc2 == NodeConfig::POSNEG) {
-                        temp.nk1_2_ = results.xVector.at(posInd2.value()).value().at(i - k - 1)
-                                      - results.xVector.at(negInd2.value()).value().at(i - k - 1);
+                        temp.nk1_2_ = lineHistory.at(posInd2.value(), i - k - 1)
+                                      - lineHistory.at(negInd2.value(), i - k - 1);
                     } else {
                         temp.nk1_2_ = 0.0;
                     }
                     // φ1n-k-2
                     if (nc == NodeConfig::POSGND) {
-                        temp.nk2_1_ = results.xVector.at(posInd.value()).value().at(i - k - 2);
+                        temp.nk2_1_ = lineHistory.at(posInd.value(), i - k - 2);
                     } else if (nc == NodeConfig::GNDNEG) {
-                        temp.nk2_1_ = -results.xVector.at(negInd.value()).value().at(i - k - 2);
+                        temp.nk2_1_ = -lineHistory.at(negInd.value(), i - k - 2);
                     } else if (nc == NodeConfig::POSNEG) {
-                        temp.nk2_1_ = results.xVector.at(posInd.value()).value().at(i - k - 2)
-                                      - results.xVector.at(negInd.value()).value().at(i - k - 2);
+                        temp.nk2_1_ = lineHistory.at(posInd.value(), i - k - 2)
+                                      - lineHistory.at(negInd.value(), i - k - 2);
                     } else {
                         temp.nk2_1_ = 0.0;
                     }
                     // φ2n-k-2
                     if (nc2 == NodeConfig::POSGND) {
-                        temp.nk2_2_ = results.xVector.at(posInd2.value()).value().at(i - k - 2);
+                        temp.nk2_2_ = lineHistory.at(posInd2.value(), i - k - 2);
                     } else if (nc2 == NodeConfig::GNDNEG) {
-                        temp.nk2_2_ = -results.xVector.at(negInd2.value()).value().at(i - k - 2);
+                        temp.nk2_2_ = -lineHistory.at(negInd2.value(), i - k - 2);
                     } else if (nc2 == NodeConfig::POSNEG) {
-                        temp.nk2_2_ = results.xVector.at(posInd2.value()).value().at(i - k - 2)
-                                      - results.xVector.at(negInd2.value()).value().at(i - k - 2);
+                        temp.nk2_2_ = lineHistory.at(posInd2.value(), i - k - 2)
+                                      - lineHistory.at(negInd2.value(), i - k - 2);
                     } else {
                         temp.nk2_2_ = 0.0;
                     }
