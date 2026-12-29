@@ -184,6 +184,10 @@ if(BUILD_TESTING)
            COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/regression_capacitor_ic.py
                    $<TARGET_FILE:josim-cli>)
   set_tests_properties(regression::capacitor_ic PROPERTIES TIMEOUT 45)
+  add_test(NAME regression::line_history
+           COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/regression_line_history.py
+                   $<TARGET_FILE:josim-cli>)
+  set_tests_properties(regression::line_history PROPERTIES TIMEOUT 45)
   add_test(NAME regression::nonlinear_inductor
            COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/regression_nonlinear_inductor.py
                    $<TARGET_FILE:josim-cli>)
